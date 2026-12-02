@@ -3,7 +3,10 @@
 //
 // 資料來源
 //   繁體：台灣 165 全民防騙網公開 API https://165.npa.gov.tw/api/article/list/{1,9}
-//   簡體：公安部刑偵局反詐專欄（海外 IP 多數會被擋，會自動改用閱讀服務 r.jina.ai）
+//   簡體：三個官方站點輪替
+//         1. 公安部刑偵局反詐專欄（海外 IP 多數會被擋，會自動改用閱讀服務 r.jina.ai）
+//         2. 12321 網絡不良與垃圾信息舉報受理中心「防騙預警」（工信部體系，直連可通）
+//         3. 中國長安網（中央政法委）案例欄目，只收標題命中反詐關鍵詞的
 //
 // 原則：只抓官方公開資料，標題改寫成一句白話；抓不到就保留上一次的資料，
 //       不編造案例、不為湊數改日期。
@@ -13,7 +16,7 @@ import fs from "node:fs/promises";
 const OUT_FILE = new URL("../news.js", import.meta.url);
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 const DAY = 86400000;
-const MAX_PER_REGION = 6;
+const MAX_PER_REGION = 8;
 const MAX_AGE_DAYS = 60; // 超過兩個月的舊公告不再進來
 const READER = "https://r.jina.ai/";
 
@@ -103,7 +106,8 @@ async function collectHant() {
       if (seenUrl.has(url) || found.some((x) => x.t === text)) continue;
 
       seenUrl.add(url);
-      found.push({ t: text, s: "165 全民防騙網", d: date, url });
+      // o = 官方原標題，大視窗在沒有摘要時可以顯示「官方公告標題」給長輩對照
+      found.push({ t: text, s: "165 全民防騙網", d: date, url, o: title });
       taken++;
     }
   }
@@ -130,6 +134,8 @@ function plainHans(title) {
   return null;
 }
 
+/* ---- 來源一：公安部刑偵局反詐專欄 ---- */
+
 const MPS_LIST = "https://www.mps.gov.cn/n2255079/n4876594/n5104076/n5104080/index.html";
 
 // 解析列表：<li><a href="…c10684808/content.html" …>标题</a><span>2026-11-28</span></li>
@@ -145,54 +151,244 @@ function parseMps(html) {
   return items;
 }
 
-async function collectHans() {
-  let html = null;
-  const attempts = [
-    () => get(MPS_LIST),
-    () => get(READER + MPS_LIST, { "x-respond-with": "html" }, 40000),
-    () => fetch(READER + MPS_LIST, { headers: { "User-Agent": UA } }).then((r) => {
-      if (!r.ok) throw new Error("HTTP " + r.status);
-      return r.text();
-    }),
-  ];
+/* ---- 來源三：棗莊公安「反電信網絡詐騙」專欄（山東省公安廳體系，直連可通） ---- */
 
-  for (let i = 0; i < attempts.length; i++) {
+const ZZ_LIST = "http://gaj.zaozhuang.gov.cn/ztzl/fdxwlzp/";
+
+// 列表項是「&middot; 標題」+ 相對連結，日期藏在 t20261124_xxx.html 這種檔名裡
+function parseZaozhuang(html) {
+  const items = [];
+  const re = /<a[^>]+href="([^"]+)"[^>]*>([\s\S]{6,120}?)<\/a>/g;
+  let m;
+  while ((m = re.exec(html))) {
+    const title = m[2]
+      .replace(/<[^>]*>/g, "")
+      .replace(/&middot;/g, "")
+      .replace(/&nbsp;/g, " ")
+      .replace(/&gt;/g, ">")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!title || title.length < 6) continue;
+    if (/^(首页|反电信网络诈骗|--|鲁公网|鲁ICP)/.test(title)) continue;
+    const dm = m[1].match(/t(20\d{2})(\d{2})(\d{2})_/) || m[1].match(/\/(20\d{2})(\d{2})(\d{2})\//);
+    if (!dm) continue; // 微信連結沒有日期，先跳過（無法確認新舊）
+    items.push({ href: m[1], title, date: `${dm[1]}-${dm[2]}-${dm[3]}` });
+  }
+  return items;
+}
+
+/* ---- 來源二：12321 防騙預警（工信部體系） ---- */
+
+const P12321_LIST = "https://www.12321.cn/warn";
+
+// 版面是「一個日期標題 + 該日期的幾則連結」：
+//   <div class="thTitle">2026-11-09</div> … <a href="/arc?aid=12158.html" title="…">
+function parse12321(html) {
+  const items = [];
+  const re = /<div class="thTitle">\s*(\d{4}-\d{2}-\d{2})\s*<\/div>|href="(\/arc\?aid=\d+\.html)"\s+title="([^"]+)"/g;
+  let m;
+  let date = "";
+  while ((m = re.exec(html))) {
+    if (m[1]) { date = m[1]; continue; }
+    const title = m[3].replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
+    if (!title || !date) continue;
+    items.push({ href: m[2], title, date });
+  }
+  return items;
+}
+
+// 文章頁是純靜態 HTML，正文就在頁面裡；抓第一段有內容的段落當摘要，
+// 讓大視窗有東西可以看，抓不到就只顯示標題。
+async function fetchDigest(url, timeout = 20000) {
+  let html;
+  try {
+    html = await get(url, {}, timeout);
+  } catch {
     try {
-      html = await attempts[i]();
-      if (/content\.html/.test(html)) {
-        console.error(`[hans] 第 ${i + 1} 個管道取得成功`);
-        break;
-      }
-      html = null;
-      console.error(`[hans] 第 ${i + 1} 個管道回傳的內容不是列表頁`);
-    } catch (e) {
-      console.error(`[hans] 第 ${i + 1} 個管道失敗：${e.message}`);
+      html = await get(READER + url, { "x-respond-with": "html" }, 40000);
+    } catch {
+      return "";
     }
   }
-  if (!html) return [];
+  const pageTitle = (html.match(/<title>([\s\S]*?)<\/title>/i) || [, ""])[1].replace(/\s+/g, " ").trim();
+  const body = html
+    .replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|li|h\d|td)>/gi, "\n")
+    .replace(/<[^>]+>/g, "\n");
 
+  const lines = body
+    .split("\n")
+    .map((s) =>
+      s.replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&quot;/g, '"')
+       .replace(/&gt;/g, " ").replace(/&lt;/g, " ").replace(/&#?\w+;/g, " ")
+       .replace(/\s+/g, " ").trim())
+    .filter((s) => s.length >= 30 && /[\u4e00-\u9fa5]/.test(s))
+    // 頁面標題、麵包屑、作者時間、版權這類都不是正文
+    .filter((s) => !pageTitle || !pageTitle.startsWith(s.slice(0, 12)) || s.length > pageTitle.length + 20)
+    .filter((s) => !/^(首页|首頁|关于|關於|友情链接|友情鏈接|机构介绍|客服|©|12321网络不良|扫一扫|返回顶部|地址：|邮编|电话|作者|来源|来自|时间|更新|分享)/.test(s))
+    .filter((s) => !/(文章来源|更新时间|分享到|责任编辑|作者：|来源：)/.test(s))
+    // 正文一定有標點
+    .filter((s) => /[。，、；：！？]/.test(s));
+
+  /* 有些站把一段用 <br> 硬切成好幾行。若某行結尾沒有句號，就往下找一行
+   * 「看起來是句子開頭」的把它接起來，避免拿到「万元。王女士一听…」這種殘句。 */
+  const STARTERS = /^(近日|近期|近來|近年来|目前|当前|随着|隨着|不少|很多|一些|有人|有些|据|據|为|為|在|经|經|根据|根據|[一二三四五六七八九十]、|第.步)/;
+  const merged = [];
+  for (let i = 0; i < lines.length; i++) {
+    let cur = lines[i];
+    let j = i;
+    while (!/[。！？…」』"]$/.test(cur) && cur.length < 160 && j + 1 < lines.length) {
+      const nxt = lines[j + 1];
+      if (STARTERS.test(nxt)) break; // 下一行是新的句子開頭，就不要硬接
+      cur += nxt;
+      j++;
+    }
+    merged.push(cur);
+    i = j;
+  }
+
+  const text = merged.filter((s) => !/^[万亿千百十元块份个条名位人年月日号度%]/.test(s));
+  const pick = (text.find((s) => /骗|詐|诈|警惕|提醒|转账|汇款|账户|钱|老人|老年/.test(s)) || text[0] || "")
+    .replace(/。{2,}/g, "。")
+    .replace(/[。，、；：]{2,}/g, (m) => m[0])
+    .replace(/([\u4e00-\u9fa5])([。，、；])/g, "$1$2");
+  if (pick.length <= 22) return "";
+  if (pick.length <= 230) return pick;
+  /* 太長就在最近的句號處收尾，不要切在半句話中間 */
+  const cut = pick.slice(0, 230);
+  const stop = Math.max(cut.lastIndexOf("。"), cut.lastIndexOf("！"), cut.lastIndexOf("？"));
+  return (stop > 120 ? cut.slice(0, stop + 1) : cut + "…");
+}
+
+/* ---- 來源三：中國長安網（中央政法委） ---- */
+
+const CHANGAN_PAGES = [
+  { url: "https://www.chinapeace.gov.cn/chinapeace/c100022/list_tw2020.shtml", source: "中国长安网 · 以案释法" },
+  { url: "https://www.chinapeace.gov.cn/chinapeace/c100016/list2020.shtml", source: "中国长安网 · 案例指导" },
+  { url: "https://www.chinapeace.gov.cn/chinapeace/c100017/list2020.shtml", source: "中国长安网 · 智能政法" },
+];
+
+// 長安網列表頁的日期只出現在網址裡（/chinapeace/c100022/2026-09/08/content_xxx.shtml）
+function parseChangan(html) {
+  const items = [];
+  const re = /<a[^>]+href="([^"]*\/20\d{2}-\d{2}\/\d{2}\/content_\d+\.s?html)"[^>]*>([\s\S]{4,120}?)<\/a>/g;
+  let m;
+  while ((m = re.exec(html))) {
+    const title = m[2].replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
+    if (!title || /详细|詳情|^\[/.test(title)) continue;
+    const dm = m[1].match(/\/(20\d{2})-(\d{2})\/(\d{2})\//);
+    if (!dm) continue;
+    items.push({ href: m[1], title, date: `${dm[1]}-${dm[2]}-${dm[3]}` });
+  }
+  return items;
+}
+
+// 三個來源各自「先直連、被擋就用閱讀服務」，任何一個掛掉都不影響其他兩個。
+async function fetchList(url, parser, want, label) {
+  const attempts = [
+    () => get(url),
+    () => get(READER + url, { "x-respond-with": "html" }, 40000),
+  ];
+  for (let i = 0; i < attempts.length; i++) {
+    try {
+      const html = await attempts[i]();
+      const items = parser(html);
+      if (items.length) {
+        console.error(`[hans] ${label} 第 ${i + 1} 個管道取得 ${items.length} 則標題`);
+        return items.slice(0, want);
+      }
+      console.error(`[hans] ${label} 第 ${i + 1} 個管道沒有解析到列表`);
+    } catch (e) {
+      console.error(`[hans] ${label} 第 ${i + 1} 個管道失敗：${e.message}`);
+    }
+  }
+  return [];
+}
+
+async function collectHans() {
   const found = [];
-  for (const item of parseMps(html)) {
-    if (!recent(item.date, 45)) continue;
-    const text = plainHans(item.title);
-    if (!text) continue;
-    // 同一件事（例如「破财消灾」）不同天出現，只留最新一次，避免列表重複。
-    if (found.some((x) => x.t === text)) continue;
+  const seenUrl = new Set();
+  const seenText = new Set();
 
+  function push(item, base, source, days) {
+    if (!recent(item.date, days)) return false;
+    const text = plainHans(item.title);
+    if (!text || seenText.has(text)) return false;
     let url;
     try {
-      url = new URL(item.href, MPS_LIST).toString().replace(/^http:/, "https:");
+      url = new URL(item.href, base).toString().replace(/^http:/, "https:");
     } catch {
-      continue;
+      return false;
     }
-    found.push({ t: text, s: "公安部刑侦局 · 反诈专栏", d: item.date, url });
-    if (found.length >= MAX_PER_REGION) break;
+    if (seenUrl.has(url)) return false;
+    seenUrl.add(url);
+    seenText.add(text);
+    found.push({ t: text, s: source, d: item.date, url, o: item.title.trim() });
+    return true;
+  }
+
+  // 1) 公安部刑偵局（最貼近官方口徑；海外 IP 常被擋，擋了就靠下面兩個來源補）
+  const mps = await fetchList(MPS_LIST, parseMps, 8, "公安部");
+  for (const it of mps) if (found.length < 2) push(it, MPS_LIST, "公安部刑侦局 · 反诈专栏", 45);
+
+  // 2) 棗莊公安反詐專欄：內容最貼近長輩日常，收 3 則
+  const zz = await fetchList(ZZ_LIST, parseZaozhuang, 10, "枣庄反诈");
+  let zzTaken = 0;
+  for (const it of zz) {
+    if (zzTaken >= 3) break;
+    if (!recent(it.date, 120)) continue;
+    let url;
+    try { url = new URL(it.href, "http://gaj.zaozhuang.gov.cn/ztzl/fdxwlzp/").toString(); } catch { continue; }
+    if (seenUrl.has(url)) continue;
+    const text = plainHans(it.title) || it.title;
+    if (!text || seenText.has(text)) continue;
+    seenUrl.add(url);
+    seenText.add(text);
+    found.push({ t: text, s: "枣庄公安 · 反电信网络诈骗", d: it.date, url, o: it.title.trim() });
+    zzTaken++;
+  }
+
+  // 3) 12321 防騙預警：預警類標題本身就是白話提醒，收 2 則
+  const py = await fetchList(P12321_LIST, parse12321, 10, "12321");
+  let pyTaken = 0;
+  for (const it of py) {
+    if (pyTaken >= 2) break;
+    const base = "https://www.12321.cn";
+    if (!recent(it.date, 90)) continue;
+    let url;
+    try { url = new URL(it.href, base).toString(); } catch { continue; }
+    if (seenUrl.has(url)) continue;
+    // 標題自己就看得懂，直接用；看不懂的才丟給規則改寫
+    const text = plainHans(it.title) || it.title.replace(/^12321\s*[：:提醒]*\s*/, "").replace(/^【图解】/, "");
+    if (!text || seenText.has(text)) continue;
+    seenUrl.add(url);
+    seenText.add(text);
+    found.push({ t: text, s: "12321 举报中心 · 防骗预警", d: it.date, url, o: it.title.trim() });
+    pyTaken++;
+  }
+
+  // 長安網命中率太低（幾十則才一則反詐），只在前面來源不夠時才去補
+  if (found.length < 4) {
+    for (const page of CHANGAN_PAGES) {
+      if (found.length >= MAX_PER_REGION) break;
+      const list = await fetchList(page.url, parseChangan, 6, page.source);
+      for (const it of list) {
+        if (!/诈骗|骗局|骗术|受骗|反诈|养老钱|非法集资|刷单|返利|公检法|冒充|屏幕共享|保健品|投资理财|追赃/.test(it.title)) continue;
+        if (push(it, page.url, page.source, 120)) break;
+      }
+    }
   }
 
   // 按發布日期倒序，最新的在最前面
   found.sort((a, b) => (a.d < b.d ? 1 : a.d > b.d ? -1 : 0));
 
-  console.error(`[hans] 本次取得 ${found.length} 则`);
+  // 只對前幾則抓摘要（大視窗要顯示完整內容），避免拖慢每日執行
+  for (const item of found.slice(0, MAX_PER_REGION)) {
+    item.body = await fetchDigest(item.url);
+  }
+
+  console.error(`[hans] 本次取得 ${found.length} 则（有摘要 ${found.filter((x) => x.body).length} 则）`);
   return found;
 }
 
@@ -210,7 +406,7 @@ function kindOf(text) {
 }
 
 const KIND = [
-  [/送手機|送禮物|送結緣品|涉詐廣告|貼文/, "ad"],
+  [/送手机|送礼物|送结缘品|涉诈广告|贴文/, "ad"],
   [/投資|保證賺錢|帶你投資/, "invest"],
   [/涉案|檢警|監管帳戶/, "police"],
   [/普發|發錢/, "cash"],
@@ -227,6 +423,17 @@ const KIND = [
   [/公检法|公安|检察院/, "police-cn"],
   [/理财|荐股/, "invest-cn"],
   [/贷款|征信/, "loan"],
+  [/钓鱼网站|仿冒|山寨APP/, "phish"],
+  [/老年人|养老/, "elder"],
+  [/票务|抢票|机票|退改签/, "ticket"],
+  [/快递|物流|包裹/, "express"],
+  [/红包|优惠|返现|中奖/, "prize"],
+  [/征信|洗钱|跑分/, "launder"],
+  [/车辆|召回|短信|短信诈骗/, "sms-scam"],
+  [/地震|灾害|赈灾|捐款|募捐/, "disaster"],
+  [/扣费|会员|自动续费/, "deduct"],
+  [/招工|面试|入职|招聘/, "job"],
+  [/AI|换脸|声音/, "ai"],
 ];
 
 function merge(fresh, previous) {
@@ -239,14 +446,22 @@ function merge(fresh, previous) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(item.d)) continue;
     const text = item.t.trim();
     const url = String(item.url || "");
-    const kind = kindOf(text);
+    /* 12321 的預警每則是不同主題，但標題都很短、很容易被歸成同一類，
+     * 所以這一類只按「同一個連結／同一句話」去重，不套類別去重。 */
+    const loose = /12321/.test(String(item.s || ""));
+    const kind = loose ? "url:" + url : kindOf(text);
     if (seenText.has(text) || seenKind.has(kind)) continue;
     if (url && seenUrl.has(url)) continue;
     seenText.add(text);
     seenKind.add(kind);
     if (url) seenUrl.add(url);
-    out.push({ t: text, s: String(item.s || ""), d: item.d, url });
+    // body（完整內容摘要）跟 o（官方原標題）只有簡體那邊才有，有就帶上
+    const row = { t: text, s: String(item.s || ""), d: item.d, url };
+    if (typeof item.o === "string" && item.o) row.o = item.o;
+    if (typeof item.body === "string" && item.body) row.body = item.body;
+    out.push(row);
   }
+  /* 先按日期排好再取前幾則，否則後面的新資料會被前面的舊資料擠掉 */
   return sortDesc(out).slice(0, MAX_PER_REGION);
 }
 
