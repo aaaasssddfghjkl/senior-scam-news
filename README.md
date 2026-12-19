@@ -4,7 +4,7 @@
 
 ## 它是怎麼運作的
 
-1. GitHub Actions 每天 **19:40（台灣時間）** 自動執行 `scripts/fetch-news.mjs`
+1. GitHub Actions 每天 **19:40（UTC+8）** 自動執行 `scripts/fetch-news.mjs`
 2. 腳本去官方網站抓當天的防詐公告
    - 繁體：台灣 **165 全民防騙網**公開 API（涉詐資訊公告、新聞快訊）
    - 簡體：**公安部刑偵局反詐專欄**（海外 IP 常被擋，會自動改用閱讀服務）
